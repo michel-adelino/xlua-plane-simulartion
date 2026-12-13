@@ -54,6 +54,8 @@
 --          No new events and no behavior change.
 --  v0.12.6: Scenario Generator group labels are gold and event labels are purple,
 --          matching the Master Event List.
+--  v0.12.7: The armed event stays hidden until Show Activated Event is clicked.
+--          The scenario summary lists the selected groups, events, and chances.
 -- ============================================================
 
 -- ---- Settings ----
@@ -1569,6 +1571,8 @@ local session = {
     state = "idle",    -- "idle" | "active" | "active_none"
     items = {},
     status = "Not active.",
+    reveal = false,
+    note = nil,
 }
 
 local function implemented_list(group)
@@ -1640,27 +1644,6 @@ local function pct_text(value)
     local nearest = math.floor(value + 0.5)
     if math.abs(value - nearest) < 0.05 then return nearest .. "%" end
     return string.format("%.1f%%", value)
-end
-
-local function preview_text(page, no_label)
-    local groups = eligible_groups(page)
-    local n = #groups
-    if n == 0 and page.no_event == "off" then
-        return "Nothing selected on this page."
-    end
-    if page.no_event == "custom" then
-        if n == 0 then
-            return string.format("%s custom %d%%. No group is selected for the other %d%%.",
-                no_label, page.custom, 100 - page.custom)
-        end
-        local share = (100 - page.custom) / n
-        return string.format("%s %d%%. %d group(s) share the other %d%% (%s each).",
-            no_label, page.custom, n, 100 - page.custom, pct_text(share))
-    end
-    if page.no_event == "default" then
-        return string.format("%d group(s) and %s, %s each.", n, no_label, pct_text(100 / (n + 1)))
-    end
-    return string.format("%d group(s), %s each. %s is not in the roll.", n, pct_text(100 / n), no_label)
 end
 
 -- Returns kind "event" (event, group), "none", or "error" (message).
@@ -1745,17 +1728,9 @@ local function item_blurb(item)
 end
 
 local function rebuild_status()
-    if session.state == "active_none" then
-        session.status = "No event. The roll chose no failure."
-        return
-    end
-    if session.state ~= "active" then return end
-    local parts = {}
-    for _, item in ipairs(session.items) do
-        parts[#parts + 1] = item_blurb(item)
-    end
+    if session.state == "idle" then return end
     local who = (session.owner == "single") and "Single-Event" or "Scenario"
-    session.status = who .. " active.  " .. table.concat(parts, "   |   ")
+    session.status = who .. " active."
 end
 
 local function clear_effects()
@@ -1878,6 +1853,8 @@ local function activate_single()
     session.owner = "single"
     session.state = "active"
     session.items = { item }
+    session.reveal = false
+    session.note = nil
     ui_notice = ""
     rebuild_status()
     log("single armed: " .. ev.name .. " | " .. item_blurb(item))
@@ -1942,11 +1919,10 @@ local function activate_scenario()
     else
         session.state = "active"
     end
-    ui_notice = note or ""
+    session.note = note
+    session.reveal = false
+    ui_notice = ""
     rebuild_status()
-    if note and session.status then
-        session.status = session.status .. "  " .. note
-    end
 end
 
 local function deactivate()
@@ -1954,6 +1930,8 @@ local function deactivate()
     session.owner = nil
     session.state = "idle"
     session.items = {}
+    session.reveal = false
+    session.note = nil
     session.status = "Deactivated. Scripted failures were cleared."
     log("deactivated")
 end
@@ -2160,7 +2138,7 @@ local avail_count = 0
 for _, ev in ipairs(EVENTS) do
     if ev.execute then avail_count = avail_count + 1 end
 end
-log(string.format("v0.12.6 ready: %d events in the master list, %d available now", #EVENTS, avail_count))
+log(string.format("v0.12.7 ready: %d events in the master list, %d available now", #EVENTS, avail_count))
 
 -- ------------------------------------------------------------
 --  GUI
@@ -2175,6 +2153,7 @@ local COL = {   -- ImGui format 0xAABBGGRR
     PURPLE = 0xFFC060C0,
     GROUP = 0xFF0090BF,  -- Master Event List group gold, #bf9000
     EVENT = 0xFFFF0099,  -- Master Event List event purple, #9900ff
+    TRIGGER = 0xFF2541CC,  -- Master Event List trigger red, #cc4125
 }
 local BTN = {
     GREEN = 0xFF3C9C1E,
@@ -2244,8 +2223,7 @@ end
 
 local function draw_status_line()
     local col = COL.GREEN
-    if session.state == "active" then col = COL.AMBER end
-    if session.state == "active_none" then col = COL.GREY end
+    if session.state == "active" or session.state == "active_none" then col = COL.AMBER end
     for _, item in ipairs(session.items) do
         if item.fired then col = COL.RED end
     end
@@ -2396,6 +2374,8 @@ local function draw_debug_session()
     end
 end
 
+local draw_reveal_button
+
 local function draw_single()
     local ev = EVENTS_BY_ID[single_id]
     local locked = session_locked()
@@ -2489,6 +2469,7 @@ local function draw_single()
     if imgui.Button("Reset", 80, 30) then reset_all() end
     imgui.Separator()
     draw_status_line()
+    draw_reveal_button(false)
 
     local changed, debug_on = imgui.Checkbox("Show debug", show_debug)
     if changed then show_debug = debug_on end
@@ -2577,7 +2558,94 @@ local function draw_group(page, group, is_primary, store)
     imgui.Separator()
 end
 
-local function draw_no_event(page, title)
+local function phase_label(id)
+    for _, phase in ipairs(PHASES) do
+        if phase.id == id then return phase.label end
+    end
+    return id
+end
+
+local function draw_selection_tree(page, no_label, is_primary)
+    local groups = eligible_groups(page)
+    local n = #groups
+    if n == 0 and page.no_event == "off" then
+        ctext(COL.GREY, "Nothing selected on this page.")
+        return
+    end
+    if page.no_event == "custom" and n == 0 then
+        ctext(COL.GREY, string.format("%s custom %d%%. No group is selected for the other %d%%.",
+            no_label, page.custom, 100 - page.custom))
+        return
+    end
+    local no_pct, group_pct
+    if page.no_event == "custom" then
+        no_pct = page.custom
+        group_pct = (100 - page.custom) / n
+    elseif page.no_event == "default" then
+        no_pct = 100 / (n + 1)
+        group_pct = no_pct
+    else
+        group_pct = 100 / n
+    end
+    ctext(COL.GREY, "Selection")
+    if no_pct then
+        ctext(COL.GREY, "  " .. no_label .. "  " .. pct_text(no_pct))
+    else
+        ctext(COL.GREY, "  " .. no_label .. " is not in the roll.")
+    end
+    local phase_id = nil
+    for _, bucket in ipairs(groups) do
+        local group = bucket.group
+        if group.phase ~= phase_id then
+            phase_id = group.phase
+            ctext(COL.CYAN, "  " .. phase_label(phase_id))
+        end
+        ctext(COL.GROUP, "    " .. group.label .. "  " .. pct_text(group_pct))
+        local each = group_pct / #bucket.events
+        for _, ev in ipairs(bucket.events) do
+            ctext(COL.EVENT, "      " .. ev.short .. "  " .. pct_text(each))
+        end
+        if is_primary then
+            local which = page.secondary[group.id]
+            if which == "a" or which == "b" then
+                local name = (which == "a") and "Secondary A" or "Secondary B"
+                ctext(COL.GREY, "      If this group is picked, also roll " .. name .. ".")
+            end
+        end
+    end
+end
+
+local function draw_armed_lines()
+    if session.state == "idle" then
+        ctext(COL.GREY, "Not active.")
+        return
+    end
+    if session.state == "active_none" then
+        ctext(COL.TRIGGER, "No event. The roll chose no failure.")
+    else
+        for _, item in ipairs(session.items) do
+            ctext(COL.TRIGGER, item_blurb(item))
+        end
+    end
+    if session.note and session.note ~= "" then
+        ctext(COL.TRIGGER, session.note)
+    end
+end
+
+function draw_reveal_button(plural)
+    local label
+    if session.reveal then
+        label = plural and "Hide Activated Event(s)" or "Hide Activated Event"
+    else
+        label = plural and "Show Activated Event(s)" or "Show Activated Event"
+    end
+    if imgui.Button(label, plural and 220 or 200, 26) then
+        session.reveal = not session.reveal
+    end
+    if session.reveal then draw_armed_lines() end
+end
+
+local function draw_no_event(page, title, is_primary)
     local locked = session_locked()
     local on = page.no_event ~= "off"
     local c, v = imgui.Checkbox(title, on)
@@ -2606,7 +2674,8 @@ local function draw_no_event(page, title)
             if ic and not locked then page.custom = clamp_num(iv, 0, 100) end
         end
     end
-    ctext(COL.GREY, preview_text(page, title))
+    draw_selection_tree(page, title, is_primary)
+    draw_reveal_button(true)
 end
 
 local function draw_scenario_page(page, page_key, is_primary, no_label)
@@ -2632,7 +2701,7 @@ local function draw_scenario_page(page, page_key, is_primary, no_label)
         end
     end
     ctext(COL.CYAN, no_label .. "?")
-    draw_no_event(page, no_label)
+    draw_no_event(page, no_label, is_primary)
     local problems = page_problems(page, is_primary and "Primary" or no_label)
     for _, msg in ipairs(problems) do ctext(COL.AMBER, msg) end
     imgui.PopID()
@@ -2750,7 +2819,7 @@ function sg_on_close(wnd) sg_wnd = nil end
 function ei_show_window()
     if ei_wnd then return end
     ei_wnd = float_wnd_create(860, 740, 1, true)
-    float_wnd_set_title(ei_wnd, "Single-Event Generator v0.12.6")
+    float_wnd_set_title(ei_wnd, "Single-Event Generator v0.12.7")
     float_wnd_set_imgui_builder(ei_wnd, "ei_build_gui")
     float_wnd_set_onclose(ei_wnd, "ei_on_close")
     float_wnd_set_position(ei_wnd, 80, 60)
@@ -2769,7 +2838,7 @@ function sg_show_window()
     snapshot_ranges()
     -- Slightly smaller than before so it fits common 1080p panels.
     sg_wnd = float_wnd_create(980, 720, 1, true)
-    float_wnd_set_title(sg_wnd, "Scenario Generator v0.12.6")
+    float_wnd_set_title(sg_wnd, "Scenario Generator v0.12.7")
     float_wnd_set_imgui_builder(sg_wnd, "sg_build_gui")
     float_wnd_set_onclose(sg_wnd, "sg_on_close")
     float_wnd_set_position(sg_wnd, 120, 40)
