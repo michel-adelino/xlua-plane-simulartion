@@ -52,6 +52,8 @@
 --          starting X-Plane's fire, so the engine keeps full power.
 --  v0.12.5: Event titles and list order match the Master Event List.
 --          No new events and no behavior change.
+--  v0.12.6: Scenario Generator group labels are gold and event labels are purple,
+--          matching the Master Event List.
 -- ============================================================
 
 -- ---- Settings ----
@@ -2158,7 +2160,7 @@ local avail_count = 0
 for _, ev in ipairs(EVENTS) do
     if ev.execute then avail_count = avail_count + 1 end
 end
-log(string.format("v0.12.4 ready: %d events in the master list, %d available now", #EVENTS, avail_count))
+log(string.format("v0.12.6 ready: %d events in the master list, %d available now", #EVENTS, avail_count))
 
 -- ------------------------------------------------------------
 --  GUI
@@ -2171,6 +2173,8 @@ local COL = {   -- ImGui format 0xAABBGGRR
     GREY = 0xFFB0B0B0,
     BLUE = 0xFFE09040,
     PURPLE = 0xFFC060C0,
+    GROUP = 0xFF0090BF,  -- Master Event List group gold, #bf9000
+    EVENT = 0xFFFF0099,  -- Master Event List event purple, #9900ff
 }
 local BTN = {
     GREEN = 0xFF3C9C1E,
@@ -2190,6 +2194,14 @@ local function ctext(color, text)
     else
         imgui.TextUnformatted(text)
     end
+end
+
+local function colored_checkbox(label, selected, color)
+    if not has_colors then return imgui.Checkbox(label, selected) end
+    imgui.PushStyleColor(imgui.constant.Col.Text, color)
+    local changed, value = imgui.Checkbox(label, selected)
+    imgui.PopStyleColor()
+    return changed, value
 end
 
 local function color_button(label, color, w, h)
@@ -2512,14 +2524,18 @@ local function draw_group(page, group, is_primary, store)
     imgui.PushID(group.id)
     if #available == 0 then
         local tag = group_pending_tag(group)
-        ctext(COL.GREY, group.label .. "   (" .. tag .. ")")
+        ctext(COL.GROUP, group.label)
+        imgui.SameLine()
+        ctext(COL.GREY, "   (" .. tag .. ")")
         if group.note then ctext(COL.GREY, "    " .. group.note) end
         for _, ev in ipairs(group.events) do
-            local line = "        " .. range_text(ev, store)
             if #group.events > 1 then
-                line = "        " .. ev.short .. "    " .. range_text(ev, store)
+                ctext(COL.EVENT, "        " .. ev.short)
+                imgui.SameLine()
+                ctext(COL.GREY, "    " .. range_text(ev, store) .. "   (" .. pending_tag(ev) .. ")")
+            else
+                ctext(COL.GREY, "        " .. range_text(ev, store) .. "   (" .. pending_tag(ev) .. ")")
             end
-            ctext(COL.GREY, line .. "   (" .. pending_tag(ev) .. ")")
         end
         imgui.PopID()
         imgui.Separator()
@@ -2527,7 +2543,7 @@ local function draw_group(page, group, is_primary, store)
     end
 
     local checked = page.groups[group.id] and true or false
-    local c, v = imgui.Checkbox(group.label, checked)
+    local c, v = colored_checkbox(group.label, checked, COL.GROUP)
     if c and not locked then set_group(page, group, v) end
     if #group.events == 1 then
         imgui.SameLine()
@@ -2535,21 +2551,24 @@ local function draw_group(page, group, is_primary, store)
     end
     if group.note then ctext(COL.GREY, "    " .. group.note) end
     if #group.events == 1 and group.events[1].short ~= group.label then
-        ctext(COL.GREY, "        Runs: " .. group.events[1].short)
+        ctext(COL.GREY, "        Runs: ")
+        imgui.SameLine()
+        ctext(COL.EVENT, group.events[1].short)
     end
     if #group.events > 1 then
         for _, ev in ipairs(group.events) do
             if ev.execute then
                 imgui.PushID(ev.id)
                 local on = page.events[ev.id] and true or false
-                local ec, ev_on = imgui.Checkbox("    " .. ev.short, on)
+                local ec, ev_on = colored_checkbox("    " .. ev.short, on, COL.EVENT)
                 if ec and not locked then set_event(page, ev, ev_on) end
                 imgui.SameLine()
                 ctext(COL.AMBER, range_text(ev, store))
                 imgui.PopID()
             else
-                ctext(COL.GREY, "        " .. ev.short .. "    " .. range_text(ev, store)
-                    .. "   (" .. pending_tag(ev) .. ")")
+                ctext(COL.EVENT, "        " .. ev.short)
+                imgui.SameLine()
+                ctext(COL.GREY, "    " .. range_text(ev, store) .. "   (" .. pending_tag(ev) .. ")")
             end
         end
     end
@@ -2624,7 +2643,7 @@ local function draw_scenario()
     if shown_ranges == nil then snapshot_ranges() end
 
     ctext(COL.AMBER, "SCENARIO GENERATOR")
-    ctext(COL.GREY, #EVENTS .. " events in the master list, " .. avail_count .. " available now. Grey rows cannot be selected yet. A row marked on hold is waiting for an update.")
+    ctext(COL.GREY, #EVENTS .. " events in the master list, " .. avail_count .. " available now. A row you cannot check is not available yet. A row marked on hold is waiting for an update.")
     if ranges_differ() then
         ctext(COL.AMBER, "Trigger ranges were saved in the Single-Event Generator. Click Update Triggers to load them here.")
     else
@@ -2731,7 +2750,7 @@ function sg_on_close(wnd) sg_wnd = nil end
 function ei_show_window()
     if ei_wnd then return end
     ei_wnd = float_wnd_create(860, 740, 1, true)
-    float_wnd_set_title(ei_wnd, "Single-Event Generator v0.12.4")
+    float_wnd_set_title(ei_wnd, "Single-Event Generator v0.12.6")
     float_wnd_set_imgui_builder(ei_wnd, "ei_build_gui")
     float_wnd_set_onclose(ei_wnd, "ei_on_close")
     float_wnd_set_position(ei_wnd, 80, 60)
@@ -2750,7 +2769,7 @@ function sg_show_window()
     snapshot_ranges()
     -- Slightly smaller than before so it fits common 1080p panels.
     sg_wnd = float_wnd_create(980, 720, 1, true)
-    float_wnd_set_title(sg_wnd, "Scenario Generator v0.12.4")
+    float_wnd_set_title(sg_wnd, "Scenario Generator v0.12.6")
     float_wnd_set_imgui_builder(sg_wnd, "sg_build_gui")
     float_wnd_set_onclose(sg_wnd, "sg_on_close")
     float_wnd_set_position(sg_wnd, 120, 40)
