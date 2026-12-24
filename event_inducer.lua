@@ -56,6 +56,11 @@
 --          matching the Master Event List.
 --  v0.12.7: The armed event stays hidden until Show Activated Event is clicked.
 --          The scenario summary lists the selected groups, events, and chances.
+--  v0.12.11: "Engine 1 Fire; no Failure" shows Zibo X-Plane's fire failure
+--          only at the moment zibomod.xpl reads it, right after each X-Plane
+--          engine step, and clears it before the next one. Zibo lights the
+--          warning itself and the engine is not damaged. This needs a callback
+--          that runs before zibomod.xpl's, made through LuaJIT's FFI.
 -- ============================================================
 
 -- ---- Settings ----
@@ -257,15 +262,13 @@ ZREF.eng2_running = bind_readonly_index("EI_ENG2_RUNNING", "Eng 2 running",
 ZREF.eng1_fire_ann = bind_first("EI_ENG1_FIRE_ANN", "Eng 1 fire annun", {
     "laminar/B738/annunciator/engine1_fire",
 })
--- Writable copy of the engine-fire warning. Zibo reads the cockpit2 twin and
--- lights the fire bell, FIRE WARN, and the engine 1 fire handle from it.
--- Holding this on does not start X-Plane's fire, so the engine is not damaged.
-ZREF.fire_warn = bind_writable_index("EI_FIRE_WARN0", "Eng 1 fire warning",
-    "sim/cockpit/warnings/annunciators/engine_fires", 0)
-ZREF.fire_warn_seen = bind_readonly_index("EI_FIRE_WARN_SEEN", "Eng 1 fire warning seen",
-    "sim/cockpit2/annunciators/engine_fires", 0)
-ZREF.fire_warn_hold = find_first_dataref("Eng 1 fire warning (xlua add-on)", {
-    "eventtester/eng1_fire_warn",
+-- Zibo lights its fire warning from rel_engfir0, the same value that burns the
+-- engine. EV.native raises it for Zibo; the add-on lowers it again.
+ZREF.fire_show = find_first_dataref("Eng 1 fire warning (xlua add-on)", {
+    "eventtester/eng1_fire_pass",
+})
+ZREF.ovht_det = bind_first("EI_OVHT_DET", "OVHT/DET six-pack", {
+    "laminar/B738/annunciator/six_pack_fire",
 })
 ZREF.fire_bell = bind_first("EI_FIRE_BELL", "Fire bell", {
     "laminar/B738/annunciator/fire_bell_annun",
@@ -273,7 +276,9 @@ ZREF.fire_bell = bind_first("EI_FIRE_BELL", "Fire bell", {
 ZREF.eng1_bottle = bind_first("EI_ENG1_BOTTLE", "Eng 1 extinguisher", {
     "laminar/B738/fire/engine01/ext_switch/pos_disch",
 })
-ZREF.xp_fire0 = bind_writable("EI_XP_FIRE0", "X-Plane eng 1 fire", {
+-- Read only on purpose: FlyWithLua writes "writable" variables back after every
+-- frame, which would put the fire value back to 6 after we clear it with set().
+ZREF.xp_fire0 = bind_first("EI_XP_FIRE0", "X-Plane eng 1 fire", {
     "sim/operation/failures/rel_engfir0",
 })
 ZREF.xp_burning0 = bind_readonly_index("EI_XP_BURNING0", "Eng 1 fire intensity",
@@ -762,39 +767,173 @@ function EV.start_zibo_eng1_fire()
     log(exec.method)
 end
 
--- Warning only. No Zibo fire and no X-Plane fire, so nothing burns the engine.
-function EV.hold_fire_warn()
-    if ZREF.fire_warn then EI_FIRE_WARN0 = 1 end
-    if ZREF.fire_warn_hold then set(ZREF.fire_warn_hold, 1) end
+-- Warning only. X-Plane's engine model never sees the fire.
+EV.FIRE_RETRY_SEC = 2.0  -- no light by then: keep the value up longer (mode 2)
+EV.FIRE_TRACE_SEC = 5.0
+
+-- Two native flight loops, because Zibo reads the fire value right after the
+-- engine step, before FlyWithLua or xlua get a turn. X-Plane runs the newest
+-- callback first, so they are made when the event starts, after zibomod.xpl.
+--   after the engine step:  raise the value, so Zibo sees it
+--   before the engine step: lower it, so the engine does not
+-- If the frame loop stops arming them (script error), they stop themselves, so
+-- X-Plane never calls into a closed Lua state.
+EV.native = { arm = 0, leaks = 0, streak = 0, calls = 0 }
+EV.NATIVE_ARM = 5  -- frames they keep running without the frame loop
+EV.NATIVE_LEAK_LIMIT = 30  -- engine steps in a row with a fire before giving up
+
+function EV.native_load()
+    local n = EV.native
+    if n.lib then return true end
+    local ffi = require("ffi")
+    for _, def in ipairs({
+        "typedef float (*EI_flight_loop_f)(float, float, int, void *);",
+        "typedef struct { int size; int phase; EI_flight_loop_f callback; void *refcon; } EI_flight_loop_t;",
+        "void *XPLMCreateFlightLoop(void *);",
+        "void XPLMDestroyFlightLoop(void *);",
+        "void XPLMScheduleFlightLoop(void *, float, int);",
+        "void *XPLMFindDataRef(const char *);",
+        "int XPLMGetDatai(void *);",
+        "void XPLMSetDatai(void *, int);",
+    }) do
+        pcall(ffi.cdef, def)  -- another script may have declared it already
+    end
+    local name = "XPLM_64"
+    if SYSTEM == "LIN" then name = "Resources/plugins/XPLM_64.so" end
+    if SYSTEM == "APL" then name = "Resources/plugins/XPLM.framework/XPLM" end
+    local lib = ffi.load(name)
+    local value = lib.XPLMFindDataRef("sim/operation/failures/rel_engfir0")
+    if value == nil then error("rel_engfir0 not found") end
+
+    local function after_step()
+        if n.arm <= 0 then
+            lib.XPLMSetDatai(value, 0)
+            n.asleep = true
+            return 0
+        end
+        n.arm = n.arm - 1
+        n.calls = n.calls + 1
+        if lib.XPLMGetDatai(value) == 6 then
+            n.leaks, n.streak = n.leaks + 1, n.streak + 1
+        else
+            n.streak = 0
+        end
+        if n.streak >= EV.NATIVE_LEAK_LIMIT then n.blocked = true end
+        lib.XPLMSetDatai(value, n.blocked and 0 or 6)
+        return -1
+    end
+    local function before_step()
+        lib.XPLMSetDatai(value, 0)
+        if n.arm <= 0 then
+            n.asleep = true
+            return 0
+        end
+        return -1
+    end
+    if jit then jit.off(after_step, true); jit.off(before_step, true) end
+    n.after_cb = ffi.cast("EI_flight_loop_f", after_step)
+    n.before_cb = ffi.cast("EI_flight_loop_f", before_step)
+    n.ffi, n.lib = ffi, lib
+    return true
+end
+
+function EV.native_make(phase, callback)
+    local n = EV.native
+    local params = n.ffi.new("EI_flight_loop_t")
+    params.size = n.ffi.sizeof("EI_flight_loop_t")
+    params.phase, params.callback = phase, callback
+    return n.lib.XPLMCreateFlightLoop(n.ffi.cast("void *", params))
+end
+
+function EV.native_start()
+    local n = EV.native
+    EV.native_stop()
+    local ok, err = pcall(EV.native_load)
+    if not ok then return false, tostring(err) end
+    n.arm, n.leaks, n.streak, n.calls = EV.NATIVE_ARM, 0, 0, 0
+    n.asleep, n.blocked = false, false
+    n.before_id = EV.native_make(0, n.before_cb)
+    n.after_id = EV.native_make(1, n.after_cb)
+    n.lib.XPLMScheduleFlightLoop(n.before_id, -1, 1)
+    n.lib.XPLMScheduleFlightLoop(n.after_id, -1, 1)
+    return true
+end
+
+function EV.native_stop()
+    local n = EV.native
+    n.arm = 0
+    if n.before_id then n.lib.XPLMDestroyFlightLoop(n.before_id) end
+    if n.after_id then n.lib.XPLMDestroyFlightLoop(n.after_id) end
+    n.before_id, n.after_id = nil, nil
+end
+
+function EV.native_keep_alive()
+    local n = EV.native
+    if n.after_id == nil then return end
+    n.arm = EV.NATIVE_ARM
+    if n.asleep then
+        n.asleep = false
+        n.lib.XPLMScheduleFlightLoop(n.before_id, -1, 1)
+        n.lib.XPLMScheduleFlightLoop(n.after_id, -1, 1)
+    end
+end
+
+-- 0 = off, 1 = the add-on lowers the value right after Zibo, 2 = it stays up
+-- until just before the next engine step.
+function EV.set_fire_show(mode)
+    if ZREF.fire_show then set(ZREF.fire_show, mode) end
+    if mode == 0 then
+        EV.native_stop()
+        if ZREF.xp_fire0 then set(ZREF.xp_fire0, 0) end
+    else
+        EV.native_keep_alive()
+    end
 end
 
 function EV.release_fire_warn()
-    local f = EV.fire_only
-    if not f.active then return end
-    if ZREF.fire_warn then EI_FIRE_WARN0 = 0 end
-    if ZREF.fire_warn_hold then set(ZREF.fire_warn_hold, 0) end
+    if not EV.fire_only.active then return end
+    EV.set_fire_show(0)
     log("engine 1 fire warning released")
 end
 
-function EV.block_real_fire()
-    if ZREF.eng1_fire and EI_ZIBO_ENG1_FIRE ~= 0 then
-        EI_ZIBO_ENG1_FIRE = 0
-    end
-    if ZREF.xp_fire0 and EI_XP_FIRE0 ~= 0 then
-        EI_XP_FIRE0 = 0
-    end
+function EV.fire_leaks()
+    return EV.native.leaks
+end
+
+function EV.fire_lit()
+    return ZREF.eng1_fire_ann ~= nil and EI_ENG1_FIRE_ANN > 0.01
+end
+
+function EV.fire_trace(t)
+    log(string.format("fire trace %.0f s: mode %d, callbacks %d, value %s, Zibo fire %s, handle %.2f, bell %.2f, OVHT/DET %.2f, "
+        .. "MC %.2f, burning %.2f, leaks %d, N1 %.1f / %.1f, running %s, start lever %.2f, XP fail %s, flameout %s, seize %s",
+        t, EV.fire_only.mode, EV.native.calls, ZREF.xp_fire0 and tostring(EI_XP_FIRE0) or "-", ZREF.eng1_fire and tostring(EI_ZIBO_ENG1_FIRE) or "-",
+        ZREF.eng1_fire_ann and EI_ENG1_FIRE_ANN or 0, ZREF.fire_bell and EI_FIRE_BELL or 0,
+        ZREF.ovht_det and EI_OVHT_DET or 0, ZREF.master_caution and EI_MASTER_CAUTION or 0,
+        ZREF.xp_burning0 and EI_XP_BURNING0 or 0, EV.fire_leaks(), n1_1(), n1_2(),
+        REF_ENG1_RUNNING and tostring(EI_ENG1_RUNNING) or "-", REF_MIX1 and EI_MIX1 or 0,
+        ZREF.xp_fail0 and tostring(EI_XP_FAIL0) or "-", ZREF.xp_flameout0 and tostring(EI_XP_FLAMEOUT0) or "-",
+        ZREF.xp_seize0 and tostring(EI_XP_SEIZE0) or "-"))
 end
 
 function EV.start_eng1_fire_only()
     local f = EV.fire_only
-    if ZREF.fire_warn == nil and ZREF.fire_warn_hold == nil then
-        exec.method = "Engine fire warning NOT FOUND (sim/cockpit/warnings/annunciators/engine_fires[0])"
+    if ZREF.fire_show == nil then
+        exec.method = "xlua add-on NOT updated (eventtester/eng1_fire_pass missing). "
+            .. "Copy the new B738.a_0_event_tester into the Zibo xlua scripts."
+        log(exec.method)
+        return
+    end
+    local ok, err = EV.native_start()
+    if not ok then
+        exec.method = "Engine 1 fire warning could not start: " .. err
         log(exec.method)
         return
     end
     f.active, f.since, f.stopped_at, f.released = true, EI_RUN_TIME, nil, false
-    EV.hold_fire_warn()
-    exec.method = "Engine 1 fire warning held on. No X-Plane fire, so the engine keeps running."
+    f.was_lit, f.mode, f.next_trace = false, 1, 1
+    EV.set_fire_show(f.mode)
+    exec.method = "Engine 1 fire warning on. The fire is hidden from the engine, so it keeps running."
     log(exec.method)
 end
 
@@ -802,35 +941,44 @@ function EV.maintain_eng1_fire_only()
     local f = EV.fire_only
     if not f.active then return nil end
     local t = EI_RUN_TIME - f.since
-    if f.released then
-        return EV.note_method("Extinguisher discharged. Fire warning released. Engine 1 running.")
-    end
-    if ZREF.eng1_bottle and EI_ENG1_BOTTLE >= 0.5 then
+    -- The handle turns either way: -1 = left bottle, +1 = right bottle.
+    if not f.released and ZREF.eng1_bottle and math.abs(EI_ENG1_BOTTLE) >= 0.5 then
         f.released = true
-        if ZREF.fire_warn then EI_FIRE_WARN0 = 0 end
-        if ZREF.fire_warn_hold then set(ZREF.fire_warn_hold, 0) end
+        EV.set_fire_show(0)
         log("fire only: extinguisher discharged, warning released")
-        return EV.note_method("Extinguisher discharged. Fire warning released. Engine 1 running.")
     end
-    EV.hold_fire_warn()
-    EV.block_real_fire()
+    if f.released then
+        return EV.note_method("Extinguisher discharged. Fire warning released.")
+    end
+    if not f.was_lit and EV.fire_lit() then
+        f.was_lit = true
+        log(string.format("fire only: Zibo lit the fire warning at %.1f s, mode %d", t, f.mode))
+    end
+    if f.mode == 1 and not f.was_lit and t >= EV.FIRE_RETRY_SEC then
+        f.mode = 2
+        log("fire only: no fire light yet, keeping the fire value up between engine steps")
+    end
+    EV.set_fire_show(f.mode)
+    if t >= f.next_trace then
+        EV.fire_trace(t)
+        f.next_trace = t + EV.FIRE_TRACE_SEC
+    end
     local running = REF_ENG1_RUNNING and EI_ENG1_RUNNING or 1
     if f.stopped_at == nil and (running == 0 or (n1_2() >= 60 and n1_1() < n1_2() - 20)) then
         f.stopped_at = t
         log(string.format("fire only: engine 1 lost power at %.0f s", t))
+        EV.fire_trace(t)
     end
-    local seen = ZREF.fire_warn_seen and EI_FIRE_WARN_SEEN or 0
-    local handle = EV.ann_state(ZREF.eng1_fire_ann, ZREF.eng1_fire_ann and EI_ENG1_FIRE_ANN or 0)
-    local bell = EV.ann_state(ZREF.fire_bell, ZREF.fire_bell and EI_FIRE_BELL or 0)
     local engine = f.stopped_at and string.format("Engine 1 LOST POWER at %.0f s.", f.stopped_at)
         or "Engine 1 running."
-    if t >= EV.DOOR_CHECK_SEC and seen < 0.5 and handle == "off" then
-        return EV.note_method(string.format(
-            "Fire warning did not stay on (X-Plane reset it). %s", engine))
-    end
+    if EV.fire_leaks() > 0 then engine = engine .. " Fire reached the engine model." end
     return EV.note_method(string.format(
-        "Engine 1 fire warning, %.0f s. Warning %s, fire handle %s, bell %s. %s",
-        t, seen >= 0.5 and "ON" or "off", handle, bell, engine))
+        "Engine 1 fire warning. Fire handle %s, bell %s, OVHT/DET %s, Master Caution %s. %s",
+        EV.ann_state(ZREF.eng1_fire_ann, ZREF.eng1_fire_ann and EI_ENG1_FIRE_ANN or 0),
+        EV.ann_state(ZREF.fire_bell, ZREF.fire_bell and EI_FIRE_BELL or 0),
+        EV.ann_state(ZREF.ovht_det, ZREF.ovht_det and EI_OVHT_DET or 0),
+        EV.ann_state(ZREF.master_caution, ZREF.master_caution and EI_MASTER_CAUTION or 0),
+        engine))
 end
 
 function EV.start_zibo_eng1_fire_and_fail()
@@ -2138,7 +2286,7 @@ local avail_count = 0
 for _, ev in ipairs(EVENTS) do
     if ev.execute then avail_count = avail_count + 1 end
 end
-log(string.format("v0.12.7 ready: %d events in the master list, %d available now", #EVENTS, avail_count))
+log(string.format("v0.12.11 ready: %d events in the master list, %d available now", #EVENTS, avail_count))
 
 -- ------------------------------------------------------------
 --  GUI
@@ -2297,10 +2445,10 @@ local function draw_debug()
         "Zibo R eng flameout : " .. EV.eng_fail_text(ZREF.eng2_fail, function() return EI_ZIBO_ENG2_FAIL end))
     ctext((ZREF.eng1_fire_ann and EI_ENG1_FIRE_ANN >= 0.5) and COL.RED or COL.GREY,
         "Eng 1 fire light    : " .. EV.ann_state(ZREF.eng1_fire_ann, ZREF.eng1_fire_ann and EI_ENG1_FIRE_ANN or 0))
-    ctext((ZREF.fire_warn_seen and EI_FIRE_WARN_SEEN >= 0.5) and COL.RED or COL.GREY,
-        string.format("Eng 1 fire warning  : %s   (add-on %s)",
-            ZREF.fire_warn_seen and (EI_FIRE_WARN_SEEN >= 0.5 and "ON" or "off") or "NOT FOUND",
-            ZREF.fire_warn_hold and "installed" or "not updated"))
+    ctext(EV.fire_only.active and COL.RED or COL.GREY,
+        string.format("Eng 1 fire warning  : %s   (add-on %s, leaks %d)",
+            EV.fire_only.active and (EV.fire_only.released and "released" or "ON") or "off",
+            ZREF.fire_show and "installed" or "NOT updated", EV.fire_leaks()))
     ctext(COL.GREY, string.format("XP eng 1 failures   : fire %s  power %s  flameout %s  seize %s  burning %s",
         ZREF.xp_fire0 and tostring(EI_XP_FIRE0) or "-", ZREF.xp_fail0 and tostring(EI_XP_FAIL0) or "-",
         ZREF.xp_flameout0 and tostring(EI_XP_FLAMEOUT0) or "-", ZREF.xp_seize0 and tostring(EI_XP_SEIZE0) or "-",
@@ -2819,7 +2967,7 @@ function sg_on_close(wnd) sg_wnd = nil end
 function ei_show_window()
     if ei_wnd then return end
     ei_wnd = float_wnd_create(860, 740, 1, true)
-    float_wnd_set_title(ei_wnd, "Single-Event Generator v0.12.7")
+    float_wnd_set_title(ei_wnd, "Single-Event Generator v0.12.11")
     float_wnd_set_imgui_builder(ei_wnd, "ei_build_gui")
     float_wnd_set_onclose(ei_wnd, "ei_on_close")
     float_wnd_set_position(ei_wnd, 80, 60)
@@ -2838,7 +2986,7 @@ function sg_show_window()
     snapshot_ranges()
     -- Slightly smaller than before so it fits common 1080p panels.
     sg_wnd = float_wnd_create(980, 720, 1, true)
-    float_wnd_set_title(sg_wnd, "Scenario Generator v0.12.7")
+    float_wnd_set_title(sg_wnd, "Scenario Generator v0.12.11")
     float_wnd_set_imgui_builder(sg_wnd, "sg_build_gui")
     float_wnd_set_onclose(sg_wnd, "sg_on_close")
     float_wnd_set_position(sg_wnd, 120, 40)
